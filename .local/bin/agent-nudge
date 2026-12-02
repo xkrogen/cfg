@@ -1,155 +1,74 @@
 #!/usr/bin/env python3
-"""agent-nudge: Monitor a coding agent session in Herdr and wake it up when credits reset.
+"""agent-nudge: Monitor a Codex (App/CLI) or Herdr Antigravity session and wake it when limits reset.
+
+Codex sessions (Desktop app and CLI) are monitored directly through ~/.codex state,
+live `codex app-server` `account/rateLimits/read` quota checks, and `codex queue`
+delivery (no terminal scraping or UI focus stealing). Antigravity (`agy`) sessions
+continue to use Herdr pane inspection and `herdr agent prompt`.
 
 Usage:
     agent-nudge <target> [options]
 
 Examples:
-    agent-nudge usps-setup
-    agent-nudge usps-setup --check-once
-    agent-nudge usps-setup --message "Credits restored! Please continue."
+    agent-nudge "agent nudge test"
+    agent-nudge "Reader app" --check-once
+    agent-nudge usps-agy --message "Quota restored! Please continue."
     agent-nudge --list
 """
 
 import argparse
 import datetime
+import glob
 import json
 import os
+from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+QUEUE_ACK_RE = re.compile(
+    r"Queued message ([0-9a-f-]{36}) for thread ([0-9a-f-]{36})\.",
+    re.IGNORECASE,
+)
+CODEX_LIMIT_ERROR_CODES = {
+    "usageLimitExceeded",
+    "rateLimitExceeded",
+    "serverOverloaded",
+    "policyCapacityUnavailable",
+    "flexUnavailable",
+}
+DEFAULT_CODEX_BUFFER_SEC = 15
+DEFAULT_HERDR_BUFFER_SEC = 300
 
 
-def get_herdr_bin() -> str:
-    """Resolve path to the herdr executable."""
-    env_bin = os.environ.get("HERDR_BIN_PATH")
-    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
-        return env_bin
-    local_bin = os.path.expanduser("~/.local/bin/herdr")
-    if os.path.isfile(local_bin) and os.access(local_bin, os.X_OK):
-        return local_bin
-    which_bin = shutil.which("herdr")
-    if which_bin:
-        return which_bin
-    return "herdr"
+# ---------------------------------------------------------------------------
+# Shared Utilities & Datetime Parsing
+# ---------------------------------------------------------------------------
 
 
-def run_herdr(*args: str) -> Dict[str, Any]:
-    """Execute a herdr command and parse its JSON output."""
-    binary = get_herdr_bin()
-    cmd = [binary, *args]
-    try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except FileNotFoundError:
-        print(f"Error: herdr binary not found at '{binary}'.", file=sys.stderr)
-        sys.exit(1)
-    except subprocess.TimeoutExpired:
-        print(f"Error: command '{' '.join(cmd)}' timed out.", file=sys.stderr)
-        sys.exit(1)
-
-    if proc.returncode != 0:
-        err_msg = proc.stderr.strip() or proc.stdout.strip()
-        try:
-            err_json = json.loads(err_msg)
-            return err_json
-        except Exception:
-            return {"error": {"message": err_msg, "code": proc.returncode}}
-
-    out = proc.stdout.strip()
-    if not out:
-        return {}
-    try:
-        return json.loads(out)
-    except json.JSONDecodeError:
-        return {"raw_output": out}
-
-
-def list_agents() -> List[Dict[str, Any]]:
-    """Query Herdr for all active agent sessions."""
-    res = run_herdr("agent", "list")
-    agents = res.get("result", {}).get("agents", [])
-    return agents if isinstance(agents, list) else []
-
-
-def resolve_target(query: str, agents: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Match a query string to an agent session by display name, pane ID, or session ID."""
-    clean_query = query.strip()
-    if not clean_query:
-        return None
-
-    # 1. Exact match on display_agent (e.g. 'usps-setup')
-    for a in agents:
-        if a.get("display_agent") == clean_query:
-            return a
-
-    # 2. Exact match on pane_id (e.g. 'w1:p6')
-    for a in agents:
-        if a.get("pane_id") == clean_query:
-            return a
-
-    # 3. Match on shorthand pane ID (e.g. 'p6')
-    for a in agents:
-        pane = a.get("pane_id", "")
-        if pane.endswith(f":{clean_query}") or pane == clean_query:
-            return a
-
-    # 4. Exact match on session UUID
-    for a in agents:
-        session_val = a.get("agent_session", {}).get("value")
-        if session_val and session_val.lower() == clean_query.lower():
-            return a
-
-    # 5. Case-insensitive substring match on display_agent or terminal title
-    lower_query = clean_query.lower()
-    matches = []
-    for a in agents:
-        display = (a.get("display_agent") or "").lower()
-        title = (a.get("terminal_title_stripped") or "").lower()
-        if lower_query in display or lower_query in title:
-            matches.append(a)
-
-    if len(matches) == 1:
-        return matches[0]
-    elif len(matches) > 1:
-        # Check if one of them has exact case-insensitive display match
-        for a in matches:
-            if (a.get("display_agent") or "").lower() == lower_query:
-                return a
-        print(f"Ambiguous target '{query}' matches multiple agents:", file=sys.stderr)
-        for a in matches:
-            print(
-                f"  - {a.get('pane_id')}: {a.get('display_agent')} ({a.get('terminal_title_stripped')})",
-                file=sys.stderr,
-            )
-        sys.exit(1)
-
-    return None
-
-
-def read_pane_output(pane_id: str, lines: int = 60) -> str:
-    """Read recent text lines from a Herdr pane."""
-    res = run_herdr("pane", "read", pane_id, "--lines", str(lines))
-    if "raw_output" in res:
-        return res["raw_output"]
-    if "result" in res and isinstance(res["result"], dict):
-        return res["result"].get("text", "")
-    if "error" in res:
-        print(f"Warning: Failed to read pane {pane_id}: {res['error']}", file=sys.stderr)
-    return ""
+def format_duration(seconds: float) -> str:
+    """Format seconds into a human-readable string like '2h 15m 30s'."""
+    sec = max(0, int(round(seconds)))
+    hrs = sec // 3600
+    mins = (sec % 3600) // 60
+    s = sec % 60
+    if hrs > 0:
+        return f"{hrs}h {mins:02d}m {s:02d}s"
+    if mins > 0:
+        return f"{mins}m {s:02d}s"
+    return f"{s}s"
 
 
 def parse_reset_datetime(text: str) -> Optional[datetime.datetime]:
-    """Extract and parse scheduled reset datetime from terminal text."""
+    """Extract and parse a scheduled reset datetime from error or terminal text."""
     now = datetime.datetime.now()
 
     # Pattern 1: 'try again at Oct 29th, 2026 3:17 AM' or 'Oct 29, 2026 3:17 AM'
@@ -181,7 +100,7 @@ def parse_reset_datetime(text: str) -> Optional[datetime.datetime]:
         except ValueError:
             pass
 
-    # Pattern 3: Relative duration: 'try again in 15 minutes', 'retry after 45 seconds', 'wait 10m before retrying', 'resets in 2 hours'
+    # Pattern 3: Relative duration: 'try again in 15 minutes', 'retry after 45s', 'wait 10m'
     m_rel = re.search(
         r"(?:try again|retry|resets?|wait)\s+(?:in\s+|after\s+)?(\d+)\s*(s(?:ec(?:onds?)?)?|m(?:in(?:utes?)?)?|h(?:(?:ou)?rs?)?)",
         text,
@@ -192,21 +111,20 @@ def parse_reset_datetime(text: str) -> Optional[datetime.datetime]:
         unit = m_rel.group(2).lower()
         if unit.startswith("s"):
             return now + datetime.timedelta(seconds=amount)
-        elif unit.startswith("m"):
+        if unit.startswith("m"):
             return now + datetime.timedelta(minutes=amount)
-        elif unit.startswith("h"):
+        if unit.startswith("h"):
             return now + datetime.timedelta(hours=amount)
 
     # Pattern 4: Time only: 'resets at 3:17 AM' or 'try again at 3:17 AM'
-    m3 = re.search(r"(?:resets?|try again)\s+at\s+(\d{1,2}:\d{2}\s+[AP]M)", text, re.IGNORECASE)
+    m3 = re.search(
+        r"(?:resets?|try again)\s+at\s+(\d{1,2}:\d{2}\s+[AP]M)", text, re.IGNORECASE
+    )
     if m3:
         try:
             t = datetime.datetime.strptime(m3.group(1).strip(), "%I:%M %p").time()
             target = datetime.datetime.combine(now.date(), t)
             if target < now:
-                # If pushing to tomorrow places reset within a plausible future limit window (<= 6 hours away),
-                # assume tomorrow morning (e.g., now=11:30 PM, reset=1:00 AM).
-                # Otherwise, the reset time was earlier today and has already passed.
                 if (target + datetime.timedelta(days=1) - now).total_seconds() <= 6 * 3600:
                     target += datetime.timedelta(days=1)
             return target
@@ -226,27 +144,792 @@ def parse_reset_datetime(text: str) -> Optional[datetime.datetime]:
     return None
 
 
-def inspect_session(
-    pane_id: str, agent_meta: Dict[str, Any]
+# ---------------------------------------------------------------------------
+# Codex Unified Backend (~/.codex + app-server RPC + codex queue)
+# ---------------------------------------------------------------------------
+
+
+def get_codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex")))
+
+
+def get_codex_bin() -> str:
+    """Resolve path to the codex executable."""
+    candidates = [
+        os.environ.get("CODEX_BIN_PATH"),
+        os.path.expanduser("~/.local/bin/codex"),
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+        shutil.which("codex"),
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return "codex"
+
+
+def find_latest_sqlite(codex_home: Path, prefix: str) -> Optional[Path]:
+    """Find the highest-versioned `<prefix>_<N>.sqlite` file in codex_home."""
+    best_ver = -1
+    best_path: Optional[Path] = None
+    for p in codex_home.glob(f"{prefix}_*.sqlite"):
+        m = re.match(rf"^{re.escape(prefix)}_(\d+)\.sqlite$", p.name)
+        if m:
+            ver = int(m.group(1))
+            if ver > best_ver:
+                best_ver = ver
+                best_path = p
+    return best_path
+
+
+def connect_sqlite_ro(db_path: Optional[Path]) -> Optional[sqlite3.Connection]:
+    if not db_path or not db_path.is_file():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        con.row_factory = sqlite3.Row
+        return con
+    except sqlite3.Error:
+        return None
+
+
+def load_session_index_names(codex_home: Path) -> Dict[str, str]:
+    idx_file = codex_home / "session_index.jsonl"
+    names: Dict[str, str] = {}
+    if not idx_file.is_file():
+        return names
+    try:
+        with open(idx_file, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    tid = obj.get("id")
+                    tname = obj.get("thread_name")
+                    if isinstance(tid, str) and isinstance(tname, str) and tname.strip():
+                        names[tid] = tname.strip()
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        pass
+    return names
+
+
+def load_locked_thread_ids(codex_home: Path) -> Set[str]:
+    """Return UUIDs of threads with an active writer lock file in thread-writer-locks."""
+    lock_dir = codex_home / "thread-writer-locks"
+    locked: Set[str] = set()
+    if not lock_dir.is_dir():
+        return locked
+    for p in lock_dir.glob("*.lock"):
+        if p.name.startswith("."):
+            continue
+        tid = p.stem
+        if UUID_RE.match(tid):
+            locked.add(tid.lower())
+    return locked
+
+
+def clean_thread_label(
+    thread_id: str,
+    db_name: Optional[str],
+    idx_name: Optional[str],
+    title: Optional[str],
+    cwd: Optional[str],
+) -> str:
+    for candidate in (db_name, idx_name):
+        if candidate and candidate.strip():
+            return candidate.strip()
+    if title:
+        for line in title.splitlines():
+            s = line.strip().lstrip("#").strip()
+            if s and not s.lower().startswith("files pasted by the user"):
+                return s[:60]
+    if cwd:
+        base = os.path.basename(cwd.rstrip("/"))
+        if base:
+            return base
+    return thread_id[:8]
+
+
+def origin_kind(originator: Optional[str]) -> str:
+    orig = (originator or "").strip()
+    if orig in ("Codex Desktop", "codex_work_desktop"):
+        return "app"
+    if orig in ("codex_named_sessions", "codex-tui", "codex_cli_rs", "codex_exec"):
+        return "cli"
+    return orig or "codex"
+
+
+def list_codex_sessions(
+    codex_home: Optional[Path] = None,
+    include_subagents: bool = False,
+    max_unloaded: int = 20,
+) -> List[Dict[str, Any]]:
+    """Query ~/.codex state for live and recent Codex threads."""
+    home = codex_home or get_codex_home()
+    state_db = find_latest_sqlite(home, "state")
+    con = connect_sqlite_ro(state_db)
+    if not con:
+        return []
+
+    idx_names = load_session_index_names(home)
+    locked_ids = load_locked_thread_ids(home)
+
+    try:
+        cols = {r["name"] for r in con.execute("PRAGMA table_info(threads)").fetchall()}
+        has_name = "name" in cols
+        has_originator = "originator" in cols
+        has_archived = "archived" in cols
+
+        select_cols = [
+            "id",
+            "title",
+            "cwd",
+            "source",
+            "updated_at",
+            "archived_at",
+            "rollout_path",
+            "name" if has_name else "NULL AS name",
+            "originator" if has_originator else "NULL AS originator",
+            "archived" if has_archived else "0 AS archived",
+        ]
+        sql = f"SELECT {', '.join(select_cols)} FROM threads ORDER BY updated_at DESC"
+        rows = con.execute(sql).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+
+    loaded_list: List[Dict[str, Any]] = []
+    unloaded_list: List[Dict[str, Any]] = []
+
+    for r in rows:
+        if r["archived_at"] is not None or r["archived"]:
+            continue
+        source = r["source"] or ""
+        is_subagent = source.startswith("{")
+        if is_subagent and not include_subagents:
+            continue
+
+        tid = r["id"]
+        is_loaded = tid.lower() in locked_ids
+        display_name = clean_thread_label(
+            tid, r["name"], idx_names.get(tid), r["title"], r["cwd"]
+        )
+        entry = {
+            "backend": "codex",
+            "thread_id": tid,
+            "display_name": display_name,
+            "raw_name": (r["name"] or idx_names.get(tid) or "").strip(),
+            "title": (r["title"] or "").strip(),
+            "cwd": r["cwd"] or "",
+            "origin": origin_kind(r["originator"]),
+            "originator": r["originator"] or "",
+            "is_loaded": is_loaded,
+            "is_subagent": is_subagent,
+            "updated_at": r["updated_at"] or 0,
+            "rollout_path": r["rollout_path"] or "",
+        }
+        if is_loaded:
+            loaded_list.append(entry)
+        elif len(unloaded_list) < max_unloaded:
+            unloaded_list.append(entry)
+
+    return loaded_list + unloaded_list
+
+
+def read_rollout_tail(rollout_path: str, max_lines: int = 120) -> Dict[str, Any]:
+    """Read tail of a Codex rollout JSONL for turn lifecycle, rate limits, and last reply."""
+    out: Dict[str, Any] = {
+        "lifecycle_state": None,  # 'inProgress' | 'completed' | 'interrupted'
+        "rate_limits": None,
+        "last_agent_text": "",
+    }
+    if not rollout_path or not os.path.isfile(rollout_path):
+        return out
+
+    try:
+        with open(rollout_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            chunk_size = min(size, 262144)
+            f.seek(size - chunk_size)
+            lines = f.read().decode("utf-8", errors="replace").splitlines()[-max_lines:]
+    except OSError:
+        return out
+
+    for line in lines:
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        otype = obj.get("type")
+        payload = obj.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        ptype = payload.get("type")
+
+        if otype == "event_msg":
+            if ptype == "task_started":
+                out["lifecycle_state"] = "inProgress"
+            elif ptype == "task_complete":
+                out["lifecycle_state"] = "completed"
+            elif ptype == "turn_aborted":
+                out["lifecycle_state"] = "interrupted"
+            elif ptype == "token_count" and payload.get("rate_limits"):
+                out["rate_limits"] = payload["rate_limits"]
+        elif otype == "response_item" and ptype == "message" and payload.get("role") == "assistant":
+            texts = [
+                c.get("text", "")
+                for c in (payload.get("content") or [])
+                if isinstance(c, dict) and isinstance(c.get("text"), str)
+            ]
+            if texts:
+                out["last_agent_text"] = "\n".join(texts)
+
+    return out
+
+
+def fetch_codex_account_rate_limits(
+    codex_home: Optional[Path] = None, timeout_sec: float = 8.0
+) -> Optional[Dict[str, Any]]:
+    """Query live OpenAI rate limits via a short-lived `codex app-server` stdio RPC."""
+    binary = get_codex_bin()
+    env = os.environ.copy()
+    if codex_home:
+        env["CODEX_HOME"] = str(codex_home)
+
+    try:
+        proc = subprocess.Popen(
+            [binary, "app-server", "--listen", "stdio://"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+    except OSError:
+        return None
+
+    deadline = time.monotonic() + timeout_sec
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+
+        def send_rpc(payload: Dict[str, Any]) -> None:
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
+
+        def read_response(expected_id: int) -> Optional[Dict[str, Any]]:
+            while time.monotonic() < deadline:
+                line = proc.stdout.readline()
+                if not line:
+                    return None
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if msg.get("id") == expected_id and "method" not in msg:
+                    return msg
+            return None
+
+        send_rpc(
+            {
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "clientInfo": {
+                        "name": "agent-nudge",
+                        "title": "agent-nudge",
+                        "version": "0.3.0",
+                    },
+                    "capabilities": None,
+                },
+            }
+        )
+        init_res = read_response(1)
+        if not init_res or "error" in init_res:
+            return None
+
+        send_rpc({"method": "initialized", "params": {}})
+        send_rpc({"id": 2, "method": "account/rateLimits/read", "params": None})
+        rl_res = read_response(2)
+        if not rl_res or "error" in rl_res:
+            return None
+        result = rl_res.get("result")
+        return result if isinstance(result, dict) else None
+    except Exception:
+        return None
+    finally:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def normalize_codex_rate_limits(
+    rpc_data: Optional[Dict[str, Any]], rollout_rl: Optional[Dict[str, Any]]
 ) -> Dict[str, Any]:
-    """Inspect pane output and determine agent limit status, reset time, and credit info."""
+    """Normalize live RPC (`camelCase`) or rollout (`snake_case`) rate-limit snapshots."""
+    ordinary_allowed: Optional[bool] = None
+    rl: Dict[str, Any] = {}
+
+    if isinstance(rpc_data, dict):
+        if isinstance(rpc_data.get("ordinaryUsageAllowed"), bool):
+            ordinary_allowed = rpc_data["ordinaryUsageAllowed"]
+        if isinstance(rpc_data.get("rateLimits"), dict):
+            rl = rpc_data["rateLimits"]
+    elif isinstance(rollout_rl, dict):
+        rl = rollout_rl
+
+    primary = rl.get("primary") if isinstance(rl.get("primary"), dict) else {}
+    secondary = rl.get("secondary") if isinstance(rl.get("secondary"), dict) else {}
+
+    def parse_window(w: Dict[str, Any]) -> Tuple[Optional[float], Optional[int], Optional[datetime.datetime]]:
+        used = w.get("usedPercent", w.get("used_percent"))
+        used_f = float(used) if isinstance(used, (int, float)) else None
+        left_pct = max(0, min(100, int(round(100.0 - used_f)))) if used_f is not None else None
+        resets_raw = w.get("resetsAt", w.get("resets_at"))
+        resets_dt = (
+            datetime.datetime.fromtimestamp(int(resets_raw))
+            if isinstance(resets_raw, (int, float)) and resets_raw > 0
+            else None
+        )
+        return used_f, left_pct, resets_dt
+
+    p_used, p_left, p_reset = parse_window(primary)
+    s_used, s_left, s_reset = parse_window(secondary)
+
+    reached_type = rl.get("rateLimitReachedType", rl.get("rate_limit_reached_type"))
+    spend_reached = bool(rl.get("spendControlReached", rl.get("spend_control_reached")))
+
+    return {
+        "ordinary_usage_allowed": ordinary_allowed,
+        "primary_used_pct": p_used,
+        "credit_percent": p_left,
+        "primary_reset": p_reset,
+        "secondary_used_pct": s_used,
+        "weekly_percent": s_left,
+        "secondary_reset": s_reset,
+        "rate_limit_reached_type": reached_type if isinstance(reached_type, str) else None,
+        "spend_control_reached": spend_reached,
+        "source": "rpc" if isinstance(rpc_data, dict) else ("rollout" if rollout_rl else "none"),
+    }
+
+
+def inspect_codex_session(
+    session: Dict[str, Any],
+    codex_home: Optional[Path] = None,
+    fetch_live_quota: bool = True,
+) -> Dict[str, Any]:
+    """Inspect a Codex thread via SQLite history, rollout JSONL, and live quota RPC."""
+    home = codex_home or get_codex_home()
+    tid = session["thread_id"]
+    locked_ids = load_locked_thread_ids(home)
+    is_loaded = tid.lower() in locked_ids
+
+    # 1. Latest turn state from thread_history SQLite
+    turn_id: Optional[str] = None
+    turn_status: Optional[str] = None
+    turn_err_code: Optional[str] = None
+    turn_err_msg: Optional[str] = None
+
+    hist_db = find_latest_sqlite(home, "thread_history")
+    con_hist = connect_sqlite_ro(hist_db)
+    if con_hist:
+        try:
+            row = con_hist.execute(
+                "SELECT turn_id, status, error_json FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1",
+                (tid,),
+            ).fetchone()
+            if row:
+                turn_id = row["turn_id"]
+                turn_status = row["status"]
+                if row["error_json"]:
+                    try:
+                        err_obj = json.loads(row["error_json"])
+                        turn_err_msg = err_obj.get("message")
+                        info_val = err_obj.get("codexErrorInfo")
+                        turn_err_code = info_val if isinstance(info_val, str) else None
+                    except json.JSONDecodeError:
+                        turn_err_msg = row["error_json"]
+        except sqlite3.Error:
+            pass
+        finally:
+            con_hist.close()
+
+    # 2. Check queued messages & active goal
+    queued_count = 0
+    q_db = find_latest_sqlite(home, "queue")
+    con_q = connect_sqlite_ro(q_db)
+    if con_q:
+        try:
+            q_row = con_q.execute(
+                "SELECT COUNT(*) AS c FROM queued_items WHERE thread_id = ?", (tid,)
+            ).fetchone()
+            if q_row:
+                queued_count = int(q_row["c"])
+        except sqlite3.Error:
+            pass
+        finally:
+            con_q.close()
+
+    goal_status: Optional[str] = None
+    g_db = find_latest_sqlite(home, "goals")
+    con_g = connect_sqlite_ro(g_db)
+    if con_g:
+        try:
+            g_row = con_g.execute(
+                "SELECT status FROM thread_goals WHERE thread_id = ?", (tid,)
+            ).fetchone()
+            if g_row:
+                goal_status = g_row["status"]
+        except sqlite3.Error:
+            pass
+        finally:
+            con_g.close()
+
+    # 3. Rollout tail for fallback rate limits & immediate turn lifecycle
+    rollout = read_rollout_tail(session.get("rollout_path", ""))
+    if rollout["lifecycle_state"] == "inProgress" and turn_status != "inProgress":
+        turn_status = "inProgress"
+
+    # 4. Quota snapshot (live RPC preferred, rollout fallback)
+    rpc_quota = fetch_codex_account_rate_limits(home) if fetch_live_quota else None
+    quota = normalize_codex_rate_limits(rpc_quota, rollout["rate_limits"])
+
+    credit_percent = quota["credit_percent"]
+    weekly_percent = quota["weekly_percent"]
+    ordinary_allowed = quota["ordinary_usage_allowed"]
+    reached_type = quota["rate_limit_reached_type"]
+    spend_reached = quota["spend_control_reached"]
+
+    # 5. Classify current session state and limit status
+    if turn_status == "inProgress":
+        agent_status = "working"
+    elif turn_status == "failed":
+        agent_status = "failed"
+    elif turn_status == "interrupted":
+        agent_status = "interrupted"
+    else:
+        agent_status = "idle"
+
+    halted_on_limit = False
+    if turn_status == "failed":
+        if turn_err_code in CODEX_LIMIT_ERROR_CODES:
+            halted_on_limit = True
+        elif turn_err_msg and re.search(
+            r"usage limit|rate limit|quota(?: has been)? exceeded|too many requests|server overloaded",
+            turn_err_msg,
+            re.IGNORECASE,
+        ):
+            halted_on_limit = True
+
+    if ordinary_allowed is not None:
+        account_exhausted = (not ordinary_allowed) or bool(reached_type) or spend_reached
+    else:
+        account_exhausted = (
+            bool(reached_type)
+            or spend_reached
+            or (credit_percent == 0)
+            or (weekly_percent == 0)
+        )
+
+    # Determine applicable reset timestamp
+    now = datetime.datetime.now()
+    exhausted_resets: List[datetime.datetime] = []
+    if (quota["primary_used_pct"] or 0) >= 100 and quota["primary_reset"]:
+        exhausted_resets.append(quota["primary_reset"])
+    if (quota["secondary_used_pct"] or 0) >= 100 and quota["secondary_reset"]:
+        exhausted_resets.append(quota["secondary_reset"])
+
+    err_reset = parse_reset_datetime(turn_err_msg) if turn_err_msg else None
+
+    reset_time: Optional[datetime.datetime] = None
+    if exhausted_resets:
+        reset_time = max(exhausted_resets)
+    elif err_reset and (account_exhausted or err_reset > now):
+        reset_time = err_reset
+    elif account_exhausted:
+        reset_time = quota["primary_reset"] or quota["secondary_reset"]
+
+    limit_reasons: List[str] = []
+    if reached_type:
+        limit_reasons.append(reached_type)
+    if spend_reached:
+        limit_reasons.append("Spend control reached")
+    if credit_percent == 0:
+        limit_reasons.append("5h limit 0% left")
+    if weekly_percent == 0:
+        limit_reasons.append("Weekly limit 0% left")
+    if halted_on_limit and turn_err_code:
+        limit_reasons.append(turn_err_code)
+    elif account_exhausted and not limit_reasons:
+        limit_reasons.append("Usage limit exhausted")
+
+    is_currently_limited = False
+    needs_recovery_nudge = False
+
+    if agent_status == "working":
+        is_currently_limited = False
+    elif account_exhausted:
+        is_currently_limited = True
+    elif halted_on_limit and err_reset and err_reset > now and ordinary_allowed is not True:
+        is_currently_limited = True
+    elif halted_on_limit:
+        # Account quota is currently allowed/positive, and the session's final turn halted on a limit
+        quota_healthy = (ordinary_allowed is True) or (
+            credit_percent is not None
+            and credit_percent > 0
+            and (weekly_percent is None or weekly_percent > 0)
+        )
+        if quota_healthy:
+            needs_recovery_nudge = True
+
+    is_waiting_human = False
+    human_reason = ""
+    if "the mac is locked. please unlock it" in rollout["last_agent_text"].lower():
+        is_waiting_human = True
+        human_reason = "Screen locked / Waiting for unlock"
+
+    return {
+        "backend": "codex",
+        "pane_id": tid,
+        "thread_id": tid,
+        "display_name": session["display_name"],
+        "origin": session.get("origin", "codex"),
+        "is_loaded": is_loaded,
+        "agent_type": "codex",
+        "agent_status": agent_status,
+        "last_turn_id": turn_id,
+        "queued_count": queued_count,
+        "goal_status": goal_status,
+        "credit_percent": credit_percent,
+        "weekly_percent": weekly_percent,
+        "quota_percent": None,
+        "ordinary_usage_allowed": ordinary_allowed,
+        "quota_source": quota["source"],
+        "is_currently_limited": is_currently_limited,
+        "needs_recovery_nudge": needs_recovery_nudge,
+        "has_limit_notice": bool(limit_reasons) or halted_on_limit,
+        "limit_reason": ", ".join(dict.fromkeys(limit_reasons)) if limit_reasons else None,
+        "reset_time": reset_time,
+        "is_waiting_human": is_waiting_human,
+        "human_reason": human_reason,
+    }
+
+
+def send_codex_nudge(
+    thread_id: str,
+    message: str,
+    is_loaded: bool = True,
+    queued_count: int = 0,
+    codex_home: Optional[Path] = None,
+    dry_run: bool = False,
+) -> bool:
+    """Queue a continuation prompt onto a Codex thread via `codex queue`."""
+    if queued_count > 0:
+        print(
+            f"Notice: Thread {thread_id[:8]} already has {queued_count} queued message(s) pending; skipping duplicate nudge."
+        )
+        return True
+
+    cmd = [get_codex_bin(), "queue"]
+    if not is_loaded:
+        cmd.append("--resume")
+    cmd.extend(["--thread", thread_id, "--message", message])
+
+    if dry_run:
+        mode = "live queue" if is_loaded else "queue + resume"
+        print(f'[DRY-RUN] Would send ({mode}) to {thread_id}: "{message}"')
+        return True
+
+    env = os.environ.copy()
+    if codex_home:
+        env["CODEX_HOME"] = str(codex_home)
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=False,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"Error running codex queue: {exc}", file=sys.stderr)
+        return False
+
+    m = QUEUE_ACK_RE.search(proc.stdout or "")
+    if proc.returncode == 0 and m and m.group(2).lower() == thread_id.lower():
+        if proc.stderr.strip():
+            print(f"Note: {proc.stderr.strip()}", file=sys.stderr)
+        return True
+
+    err = (proc.stderr or proc.stdout or "").strip()
+    print(f"Error queueing Codex message (exit {proc.returncode}): {err}", file=sys.stderr)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Herdr Backend (Antigravity / Non-Codex Sessions Only)
+# ---------------------------------------------------------------------------
+
+
+def get_herdr_bin() -> str:
+    """Resolve path to the herdr executable."""
+    env_bin = os.environ.get("HERDR_BIN_PATH")
+    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+        return env_bin
+    local_bin = os.path.expanduser("~/.local/bin/herdr")
+    if os.path.isfile(local_bin) and os.access(local_bin, os.X_OK):
+        return local_bin
+    which_bin = shutil.which("herdr")
+    if which_bin:
+        return which_bin
+    return "herdr"
+
+
+def run_herdr(*args: str, fail_on_missing: bool = True) -> Dict[str, Any]:
+    """Execute a herdr command and parse its JSON output."""
+    binary = get_herdr_bin()
+    cmd = [binary, *args]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except FileNotFoundError:
+        if not fail_on_missing:
+            return {"error": {"code": "binary_not_found", "message": f"'{binary}' not found"}}
+        print(f"Error: herdr binary not found at '{binary}'.", file=sys.stderr)
+        sys.exit(1)
+    except subprocess.TimeoutExpired:
+        if not fail_on_missing:
+            return {"error": {"code": "timeout", "message": "herdr timed out"}}
+        print(f"Error: command '{' '.join(cmd)}' timed out.", file=sys.stderr)
+        sys.exit(1)
+
+    if proc.returncode != 0:
+        err_msg = proc.stderr.strip() or proc.stdout.strip()
+        try:
+            return json.loads(err_msg)
+        except Exception:
+            return {"error": {"message": err_msg, "code": proc.returncode}}
+
+    out = proc.stdout.strip()
+    if not out:
+        return {}
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        return {"raw_output": out}
+
+
+def list_agents() -> List[Dict[str, Any]]:
+    """Query Herdr for active agent sessions (returns [] when Herdr is not running)."""
+    res = run_herdr("agent", "list", fail_on_missing=False)
+    if "error" in res:
+        return []
+    agents = res.get("result", {}).get("agents", [])
+    return agents if isinstance(agents, list) else []
+
+
+def is_codex_herdr_agent(agent: Dict[str, Any]) -> bool:
+    return (agent.get("agent") or "").strip().lower() in ("codex", "cdx")
+
+
+def resolve_target(query: str, agents: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Match a query string to a Herdr agent session by display name, pane ID, or session ID."""
+    clean_query = query.strip()
+    if not clean_query:
+        return None
+
+    for a in agents:
+        if a.get("display_agent") == clean_query:
+            return a
+
+    for a in agents:
+        if a.get("pane_id") == clean_query:
+            return a
+
+    for a in agents:
+        pane = a.get("pane_id", "")
+        if pane.endswith(f":{clean_query}") or pane == clean_query:
+            return a
+
+    for a in agents:
+        session_val = (a.get("agent_session") or {}).get("value")
+        if session_val and session_val.lower() == clean_query.lower():
+            return a
+
+    lower_query = clean_query.lower()
+    matches = []
+    for a in agents:
+        display = (a.get("display_agent") or "").lower()
+        title = (a.get("terminal_title_stripped") or "").lower()
+        if lower_query in display or lower_query in title:
+            matches.append(a)
+
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        for a in matches:
+            if (a.get("display_agent") or "").lower() == lower_query:
+                return a
+        print(f"Ambiguous target '{query}' matches multiple agents:", file=sys.stderr)
+        for a in matches:
+            print(
+                f"  - {a.get('pane_id')}: {a.get('display_agent')} ({a.get('terminal_title_stripped')})",
+                file=sys.stderr,
+            )
+        sys.exit(1)
+
+    return None
+
+
+def read_pane_output(pane_id: str, lines: int = 60) -> str:
+    """Read recent text lines from a Herdr pane."""
+    res = run_herdr("pane", "read", pane_id, "--lines", str(lines))
+    if "raw_output" in res:
+        return res["raw_output"]
+    if "result" in res and isinstance(res["result"], dict):
+        return res["result"].get("text", "")
+    if "error" in res:
+        print(f"Warning: Failed to read pane {pane_id}: {res['error']}", file=sys.stderr)
+    return ""
+
+
+def inspect_session(pane_id: str, agent_meta: Dict[str, Any]) -> Dict[str, Any]:
+    """Inspect a Herdr pane (used for Antigravity / non-Codex sessions)."""
     raw_text = read_pane_output(pane_id, lines=60)
     agent_status = agent_meta.get("agent_status", "unknown")
     agent_type = agent_meta.get("agent", "unknown").lower()
 
-    # 1. Parse Codex 5h limit percentage
     credit_percent = None
     m_credit = re.search(r"5h (?:limit:\s*)?(\d+)% left", raw_text)
     if m_credit:
         credit_percent = int(m_credit.group(1))
 
-    # 2. Parse Codex weekly limit percentage
     weekly_percent = None
     m_weekly = re.search(r"weekly (\d+)% left", raw_text)
     if m_weekly:
         weekly_percent = int(m_weekly.group(1))
 
-    # 3. Parse AGY / generic Quota and Credit percentage
     quota_percent = None
     m_quota = re.search(r"Quota:\s*(\d+)%", raw_text, re.IGNORECASE)
     if not m_quota:
@@ -260,16 +943,12 @@ def inspect_session(
     if m_agy_credit and credit_percent is None:
         credit_percent = int(m_agy_credit.group(1))
 
-    # 4. Detect usage limit / rate limit hit
     limit_reasons = []
-
-    # Codex notices
     if re.search(r"You(?:’ve|'ve) hit your usage limit", raw_text, re.IGNORECASE):
         limit_reasons.append("Usage limit hit")
     elif re.search(r"usage limit reached", raw_text, re.IGNORECASE):
         limit_reasons.append("Usage limit reached")
 
-    # Antigravity notices
     if re.search(r"individual quota reached", raw_text, re.IGNORECASE):
         limit_reasons.append("Individual quota reached")
     if re.search(r"model[ _]capacity[ _]exhausted", raw_text, re.IGNORECASE):
@@ -297,15 +976,13 @@ def inspect_session(
         limit_reasons.append("0% credits/quota remaining")
 
     limit_reason = ", ".join(limit_reasons) if limit_reasons else None
-
     reset_time = parse_reset_datetime(raw_text)
     now = datetime.datetime.now()
 
-    # Determine if actively limited right now
     is_currently_limited = False
-
-    # Positive confirmation of available credits or active execution overrides historical limit notices in scrollback:
-    has_positive_credits = (credit_percent is not None and credit_percent > 0) or (quota_percent is not None and quota_percent > 0)
+    has_positive_credits = (credit_percent is not None and credit_percent > 0) or (
+        quota_percent is not None and quota_percent > 0
+    )
 
     if has_positive_credits:
         is_currently_limited = False
@@ -314,13 +991,8 @@ def inspect_session(
     elif is_zero_credit:
         is_currently_limited = True
     elif has_limit_notice:
-        if reset_time and reset_time > now:
-            is_currently_limited = True
-        else:
-            # Limit notice present, reset time either passed or unknown, but credits haven't verified > 0:
-            is_currently_limited = True
+        is_currently_limited = True
 
-    # 5. Check if waiting on human intervention (other than credit limit)
     is_waiting_human = False
     human_reason = ""
     raw_lower = raw_text.lower()
@@ -344,6 +1016,7 @@ def inspect_session(
         human_reason = "Agent blocked / Waiting on user interaction"
 
     return {
+        "backend": "herdr",
         "pane_id": pane_id,
         "display_name": agent_meta.get("display_agent", "unnamed"),
         "agent_type": agent_type,
@@ -352,6 +1025,7 @@ def inspect_session(
         "weekly_percent": weekly_percent,
         "quota_percent": quota_percent,
         "is_currently_limited": is_currently_limited,
+        "needs_recovery_nudge": False,
         "has_limit_notice": has_limit_notice,
         "limit_reason": limit_reason,
         "reset_time": reset_time,
@@ -361,95 +1035,306 @@ def inspect_session(
 
 
 def send_nudge(pane_id: str, message: str, dry_run: bool = False) -> bool:
-    """Send wake-up prompt to the agent pane via Herdr."""
+    """Send wake-up prompt to a Herdr agent pane."""
     if dry_run:
-        print(f"[DRY-RUN] Would send prompt to {pane_id}: \"{message}\"")
+        print(f'[DRY-RUN] Would send prompt to {pane_id}: "{message}"')
         return True
 
     res = run_herdr("agent", "prompt", pane_id, message)
     if "result" in res and res["result"].get("type") == "agent_prompted":
         return True
 
-    # Fallback to pane send-text if agent prompt is unavailable or rejected
     err_info = res.get("error", {})
     err_code = err_info.get("code") if isinstance(err_info, dict) else str(err_info)
-    print(f"Notice: herdr agent prompt returned ({err_code}); falling back to send-text...", file=sys.stderr)
+    print(
+        f"Notice: herdr agent prompt returned ({err_code}); falling back to send-text...",
+        file=sys.stderr,
+    )
     fallback = run_herdr("pane", "send-text", pane_id, f"{message}\n")
     return "error" not in fallback
 
 
-def format_duration(seconds: float) -> str:
-    """Format seconds into a human-readable string like '2h 15m 30s'."""
-    sec = int(round(seconds))
-    if sec < 0:
-        sec = 0
-    hrs = sec // 3600
-    mins = (sec % 3600) // 60
-    s = sec % 60
-    if hrs > 0:
-        return f"{hrs}h {mins:02d}m {s:02d}s"
-    if mins > 0:
-        return f"{mins}m {s:02d}s"
-    return f"{s}s"
+# ---------------------------------------------------------------------------
+# Unified Target Resolution & Monitoring Loop
+# ---------------------------------------------------------------------------
+
+
+def resolve_unified_target(
+    query: str,
+    codex_home: Optional[Path] = None,
+    codex_sessions: Optional[List[Dict[str, Any]]] = None,
+    herdr_all_agents: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve a target query to either a Codex thread (`~/.codex`) or a Herdr non-Codex agent.
+
+    Codex sessions ALWAYS resolve through the `~/.codex` backend (even if running inside a
+    Herdr pane and referenced by pane ID like `w1:p6`). Herdr is used only for non-Codex
+    agents such as Antigravity (`agy`).
+    """
+    clean = query.strip()
+    if not clean:
+        return None
+
+    home = codex_home or get_codex_home()
+    c_sessions = (
+        codex_sessions
+        if codex_sessions is not None
+        else list_codex_sessions(home, include_subagents=UUID_RE.match(clean) is not None, max_unloaded=200)
+    )
+    h_all = herdr_all_agents if herdr_all_agents is not None else list_agents()
+    h_non_codex = [a for a in h_all if not is_codex_herdr_agent(a)]
+    h_codex = [a for a in h_all if is_codex_herdr_agent(a)]
+
+    # 1. If query is a Herdr pane ID for a Codex pane, bridge it to its ~/.codex thread
+    for a in h_codex:
+        pane = a.get("pane_id", "")
+        if pane == clean or pane.endswith(f":{clean}"):
+            bridged_uuid = (a.get("agent_session") or {}).get("value")
+            if bridged_uuid:
+                clean = bridged_uuid
+                if UUID_RE.match(clean) and codex_sessions is None:
+                    c_sessions = list_codex_sessions(home, include_subagents=True, max_unloaded=200)
+                break
+            if a.get("display_agent"):
+                clean = a["display_agent"]
+                break
+
+    # 2. Exact match on Herdr non-Codex pane ID
+    for a in h_non_codex:
+        pane = a.get("pane_id", "")
+        if pane == clean or pane.endswith(f":{clean}"):
+            return {"backend": "herdr", "herdr_agent": a}
+
+    # 3. Exact UUID match (Codex or Herdr non-Codex)
+    lower = clean.lower()
+    for s in c_sessions:
+        if s["thread_id"].lower() == lower or (
+            len(lower) >= 8 and s["thread_id"].lower().startswith(lower) and re.fullmatch(r"[0-9a-f-]+", lower)
+        ):
+            return s
+    for a in h_non_codex:
+        sval = (a.get("agent_session") or {}).get("value")
+        if sval and sval.lower() == lower:
+            return {"backend": "herdr", "herdr_agent": a}
+
+    # 4. Exact display name match (case-sensitive, then case-insensitive; loaded wins ties)
+    for case_sensitive in (True, False):
+        c_exact = [
+            s
+            for s in c_sessions
+            if (
+                s["display_name"] == clean
+                or s["raw_name"] == clean
+                if case_sensitive
+                else s["display_name"].lower() == lower or s["raw_name"].lower() == lower
+            )
+        ]
+        h_exact = [
+            {"backend": "herdr", "herdr_agent": a, "is_loaded": True, "display_name": a.get("display_agent") or ""}
+            for a in h_non_codex
+            if (
+                (a.get("display_agent") or "") == clean
+                if case_sensitive
+                else (a.get("display_agent") or "").lower() == lower
+            )
+        ]
+        combined_exact = c_exact + h_exact
+        if len(combined_exact) == 1:
+            return combined_exact[0]
+        if len(combined_exact) > 1:
+            live_exact = [m for m in combined_exact if m.get("is_loaded")]
+            if len(live_exact) == 1:
+                return live_exact[0]
+            if len(live_exact) == 0:
+                # All historical unloaded threads with identical name: pick most recently updated
+                return combined_exact[0]
+            _exit_ambiguous(query, live_exact)
+
+    # 5. Case-insensitive substring match across Codex display_name/title and Herdr non-Codex
+    candidates: List[Dict[str, Any]] = []
+    for s in c_sessions:
+        if (
+            lower in s["display_name"].lower()
+            or lower in s["raw_name"].lower()
+            or lower in s["title"].lower()
+        ):
+            candidates.append(s)
+    for a in h_non_codex:
+        disp = (a.get("display_agent") or "").lower()
+        title = (a.get("terminal_title_stripped") or "").lower()
+        if lower in disp or lower in title:
+            candidates.append(
+                {
+                    "backend": "herdr",
+                    "herdr_agent": a,
+                    "is_loaded": True,
+                    "display_name": a.get("display_agent") or a.get("pane_id") or "",
+                }
+            )
+
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        live_candidates = [m for m in candidates if m.get("is_loaded")]
+        if len(live_candidates) == 1:
+            return live_candidates[0]
+        _exit_ambiguous(query, live_candidates if len(live_candidates) > 1 else candidates)
+
+    return None
+
+
+def _exit_ambiguous(query: str, matches: List[Dict[str, Any]]) -> None:
+    print(f"Ambiguous target '{query}' matches multiple sessions:", file=sys.stderr)
+    for m in matches[:10]:
+        if m.get("backend") == "codex":
+            live_tag = "live" if m.get("is_loaded") else "closed"
+            print(
+                f"  - {m['thread_id'][:8]} ({live_tag}, {m.get('origin')}): {m['display_name']}",
+                file=sys.stderr,
+            )
+        else:
+            a = m["herdr_agent"]
+            print(
+                f"  - {a.get('pane_id')} (herdr/{a.get('agent')}): {a.get('display_agent')}",
+                file=sys.stderr,
+            )
+    sys.exit(1)
+
+
+def inspect_unified_target(
+    target: Dict[str, Any], codex_home: Optional[Path] = None, fetch_live_quota: bool = True
+) -> Dict[str, Any]:
+    if target.get("backend") == "codex":
+        return inspect_codex_session(target, codex_home=codex_home, fetch_live_quota=fetch_live_quota)
+    a = target["herdr_agent"]
+    return inspect_session(a["pane_id"], a)
+
+
+def deliver_unified_nudge(
+    info: Dict[str, Any],
+    message: str,
+    codex_home: Optional[Path] = None,
+    dry_run: bool = False,
+) -> bool:
+    if info.get("backend") == "codex":
+        return send_codex_nudge(
+            thread_id=info["thread_id"],
+            message=message,
+            is_loaded=info.get("is_loaded", True),
+            queued_count=info.get("queued_count", 0),
+            codex_home=codex_home,
+            dry_run=dry_run,
+        )
+    return send_nudge(info["pane_id"], message, dry_run=dry_run)
 
 
 def print_status_card(info: Dict[str, Any]) -> None:
-    """Display a concise status card for the target agent."""
+    """Display a concise status card for the target session."""
     name = info["display_name"]
-    pane = info["pane_id"]
-    agent_type = info["agent_type"]
     status = info["agent_status"].upper()
 
-    print(f"Target Agent: {name} (Pane: {pane}, Type: {agent_type})")
-    print(f"State:        {status}")
-
-    if agent_type in ("agy", "antigravity", "antigravity_cli"):
+    if info.get("backend") == "codex":
+        tid = info["thread_id"]
+        live_str = "live" if info.get("is_loaded") else "unloaded"
+        origin = info.get("origin", "codex")
+        print(f"Target Agent: {name} (Codex {origin}, {live_str}, ID: {tid})")
+        print(f"State:        {status}")
+        credit_str = f"{info['credit_percent']}%" if info["credit_percent"] is not None else "unknown"
+        weekly_str = f"{info['weekly_percent']}%" if info["weekly_percent"] is not None else "unknown"
+        src = f" [{info.get('quota_source')}]" if info.get("quota_source") not in (None, "none") else ""
+        print(f"5h Credit:    {credit_str} left{src}")
+        print(f"Weekly Limit: {weekly_str} left")
+        if info.get("queued_count"):
+            print(f"Queued Msgs:  {info['queued_count']} pending")
+        if info.get("goal_status"):
+            print(f"Goal Status:  {info['goal_status']}")
+    else:
+        pane = info["pane_id"]
+        agent_type = info["agent_type"]
+        print(f"Target Agent: {name} (Pane: {pane}, Type: {agent_type})")
+        print(f"State:        {status}")
         quota_str = f"{info['quota_percent']}%" if info["quota_percent"] is not None else "unknown"
         print(f"Quota:        {quota_str} left")
         if info["credit_percent"] is not None:
             print(f"Credits:      {info['credit_percent']}% left")
-    else:
-        credit_str = f"{info['credit_percent']}%" if info["credit_percent"] is not None else "unknown"
-        weekly_str = f"{info['weekly_percent']}%" if info["weekly_percent"] is not None else "unknown"
-        print(f"5h Credit:    {credit_str} left")
-        print(f"Weekly Limit: {weekly_str} left")
-        if info["quota_percent"] is not None:
-            print(f"Quota:        {info['quota_percent']}% left")
 
     if info["is_currently_limited"]:
-        reset_str = info["reset_time"].strftime("%Y-%m-%d %I:%M %p") if info["reset_time"] else "unknown / retrying periodically"
+        reset_str = (
+            info["reset_time"].strftime("%Y-%m-%d %I:%M %p")
+            if info["reset_time"]
+            else "unknown / retrying periodically"
+        )
         reason = info.get("limit_reason") or "EXHAUSTED"
         print(f"Limit Status: {reason}")
         print(f"Reset Time:   {reset_str}")
+    elif info.get("needs_recovery_nudge"):
+        reason = info.get("limit_reason") or "previous limit error"
+        print(f"Limit Status: RESTORED (halted earlier on {reason}; ready to nudge)")
     else:
-        print(f"Limit Status: OK")
+        print("Limit Status: OK")
 
     if info["is_waiting_human"]:
         print(f"Human Blocker: {info['human_reason']}")
+
+
+def _credit_summary(info: Dict[str, Any]) -> str:
+    if info.get("backend") != "codex" and info["agent_type"] in (
+        "agy",
+        "antigravity",
+        "antigravity_cli",
+    ):
+        return (
+            f"quota: {info['quota_percent']}% left"
+            if info["quota_percent"] is not None
+            else "quota restored"
+        )
+    return (
+        f"5h credit: {info['credit_percent']}% left"
+        if info["credit_percent"] is not None
+        else "credits restored"
+    )
 
 
 def monitor_agent(
     target_query: str,
     message: str,
     interval: int = 60,
-    buffer_sec: int = 300,
+    buffer_sec: Optional[int] = None,
     check_once: bool = False,
     dry_run: bool = False,
     once: bool = False,
     verbose: bool = False,
+    codex_home: Optional[Path] = None,
 ) -> None:
-    """Main monitoring loop."""
+    """Main monitoring loop for Codex (`~/.codex`) and Herdr Antigravity (`agy`) targets."""
     first_run = True
     was_limited = False
+    nudged_turn_ids: Set[str] = set()
 
     while True:
-        agents = list_agents()
-        target = resolve_target(target_query, agents)
+        target = resolve_unified_target(target_query, codex_home=codex_home)
         if not target:
-            print(f"Error: Target '{target_query}' not found in active Herdr agents.", file=sys.stderr)
+            print(
+                f"Error: Target '{target_query}' not found in ~/.codex sessions or Herdr agents.",
+                file=sys.stderr,
+            )
             sys.exit(1)
 
-        info = inspect_session(target["pane_id"], target)
+        is_codex = target.get("backend") == "codex"
+        eff_buffer = (
+            buffer_sec
+            if buffer_sec is not None
+            else (DEFAULT_CODEX_BUFFER_SEC if is_codex else DEFAULT_HERDR_BUFFER_SEC)
+        )
+
+        # During normal polling, skip spawning an RPC process every tick if the thread isn't limited/failed
+        info = inspect_unified_target(
+            target, codex_home=codex_home, fetch_live_quota=first_run or was_limited
+        )
+        if is_codex and not (first_run or was_limited) and (
+            info["is_currently_limited"] or info["agent_status"] == "failed"
+        ):
+            info = inspect_unified_target(target, codex_home=codex_home, fetch_live_quota=True)
 
         if first_run or verbose:
             print_status_card(info)
@@ -458,62 +1343,69 @@ def monitor_agent(
                 return
             print("-" * 50)
 
-        pane_id = info["pane_id"]
+        target_id = info.get("thread_id") or info["pane_id"]
         display_name = info["display_name"]
+        last_turn_id = info.get("last_turn_id")
         now = datetime.datetime.now()
 
-        # 1. Check if credit limit is exhausted
+        # 1. Actively limited right now -> sleep until reset + buffer, then verify & nudge
         if info["is_currently_limited"]:
             was_limited = True
             reset_dt = info["reset_time"]
             if reset_dt and reset_dt > now:
                 remaining_sec = (reset_dt - now).total_seconds()
-                sleep_sec = remaining_sec + buffer_sec
+                sleep_sec = remaining_sec + eff_buffer
                 reset_fmt = reset_dt.strftime("%I:%M %p")
                 reason = info.get("limit_reason") or "usage limit"
-                buf_desc = format_duration(buffer_sec)
                 print(
                     f"[{now.strftime('%H:%M:%S')}] {display_name} hit {reason}. "
                     f"Reset scheduled at {reset_fmt} (in {format_duration(remaining_sec)})."
                 )
-                print(f"Sleeping for {format_duration(sleep_sec)} (until reset + {buf_desc} buffer)...")
-                
-                # Sleep in short slices (up to 30s) to detect early manual resumption or early credit reset
+                print(
+                    f"Sleeping for {format_duration(sleep_sec)} (until reset + {format_duration(eff_buffer)} buffer)..."
+                )
+
                 sleep_start = time.monotonic()
                 try:
                     while time.monotonic() - sleep_start < sleep_sec:
                         chunk = min(30.0, sleep_sec - (time.monotonic() - sleep_start))
                         time.sleep(chunk)
-                        early_agents = list_agents()
-                        early_target = resolve_target(target_query, early_agents)
+                        early_target = resolve_unified_target(target_query, codex_home=codex_home)
                         if early_target:
-                            early_info = inspect_session(early_target["pane_id"], early_target)
-                            if not early_info["is_currently_limited"]:
-                                print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Detected early credit restoration or active execution!")
+                            # Avoid hammering RPC every 30s hours before reset; check local state only
+                            early_info = inspect_unified_target(
+                                early_target, codex_home=codex_home, fetch_live_quota=False
+                            )
+                            if early_info["agent_status"] == "working":
+                                print(
+                                    f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Detected active session execution!"
+                                )
                                 break
                 except KeyboardInterrupt:
                     print("\nMonitoring cancelled by user.")
                     sys.exit(0)
 
-                # Woke up after reset time + buffer! Verify credits restored.
-                print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Reset window passed. Re-checking {display_name}...")
-                agents = list_agents()
-                target = resolve_target(target_query, agents)
-                if not target:
+                print(
+                    f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Reset window passed. Verifying quota for {display_name}..."
+                )
+                recheck_target = resolve_unified_target(target_query, codex_home=codex_home)
+                if not recheck_target:
                     print(f"Error: Target '{target_query}' lost after sleep.", file=sys.stderr)
                     sys.exit(1)
-                recheck = inspect_session(target["pane_id"], target)
+                recheck = inspect_unified_target(
+                    recheck_target, codex_home=codex_home, fetch_live_quota=True
+                )
 
-                if not recheck["is_currently_limited"]:
-                    if recheck["agent_type"] in ("agy", "antigravity", "antigravity_cli"):
-                        credit_report = f"quota: {recheck['quota_percent']}% left" if recheck['quota_percent'] is not None else "quota restored"
-                    else:
-                        credit_report = f"5h credit: {recheck['credit_percent']}% left" if recheck['credit_percent'] is not None else "credits restored"
-                    print(f"Limits cleared ({credit_report}).")
-                    print(f"Sending prompt to {display_name} ({pane_id}): \"{message}\"")
-                    success = send_nudge(pane_id, message, dry_run=dry_run)
-                    if success:
+                if recheck["agent_status"] == "working":
+                    print(f"{display_name} is already running; skipping nudge.")
+                    was_limited = False
+                elif not recheck["is_currently_limited"]:
+                    print(f"Limits cleared ({_credit_summary(recheck)}).")
+                    print(f'Sending prompt to {display_name} ({target_id}): "{message}"')
+                    if deliver_unified_nudge(recheck, message, codex_home=codex_home, dry_run=dry_run):
                         print(f"Successfully nudged {display_name} to continue!")
+                        if recheck.get("last_turn_id"):
+                            nudged_turn_ids.add(recheck["last_turn_id"])
                     else:
                         print(f"Failed to deliver prompt to {display_name}.", file=sys.stderr)
 
@@ -523,47 +1415,41 @@ def monitor_agent(
                         return
                     print(f"Resuming monitor for {display_name} (checking every {interval}s)...")
                 else:
-                    status_note = ""
-                    if recheck["credit_percent"] is not None:
-                        status_note = f" (5h credit: {recheck['credit_percent']}% left)"
-                    elif recheck["quota_percent"] is not None:
-                        status_note = f" (quota: {recheck['quota_percent']}% left)"
-                    print(f"Warning: {display_name} still reports limited{status_note}. Waiting another {interval}s...")
+                    print(
+                        f"Warning: {display_name} still reports limited ({_credit_summary(recheck)}). Waiting another {interval}s..."
+                    )
             else:
                 reason = info.get("limit_reason") or "limit exhaustion"
-                status_note = ""
-                if info["credit_percent"] is not None:
-                    status_note = f" (5h credit: {info['credit_percent']}% left)"
-                elif info["quota_percent"] is not None:
-                    status_note = f" (quota: {info['quota_percent']}% left)"
                 print(
-                    f"[{now.strftime('%H:%M:%S')}] {display_name} reports {reason}{status_note}. Checking again in {interval}s..."
+                    f"[{now.strftime('%H:%M:%S')}] {display_name} reports {reason} ({_credit_summary(info)}). Checking again in {interval}s..."
                 )
 
-        # 2. Check if agent was previously limited and is now ready/restored
-        elif was_limited and not info["is_currently_limited"]:
-            if info["agent_type"] in ("agy", "antigravity", "antigravity_cli"):
-                credit_report = f"quota: {info['quota_percent']}% left" if info['quota_percent'] is not None else "quota restored"
+        # 2. Previously limited (or halted on usageLimitExceeded before monitoring started) & quota is now restored
+        elif (
+            was_limited
+            or (info.get("needs_recovery_nudge") and last_turn_id not in nudged_turn_ids)
+        ) and not info["is_currently_limited"]:
+            if info["agent_status"] == "working":
+                was_limited = False
             else:
-                credit_report = f"5h credit: {info['credit_percent']}% left" if info['credit_percent'] is not None else "credits restored"
-            print(f"[{now.strftime('%H:%M:%S')}] Limits cleared ({credit_report})! Nudging {display_name}...")
-            send_nudge(pane_id, message, dry_run=dry_run)
-            was_limited = False
-            if once:
-                print("Nudge complete (--once). Exiting.")
-                return
-            print(f"Resuming monitor for {display_name} (checking every {interval}s)...")
+                print(
+                    f"[{now.strftime('%H:%M:%S')}] Limits cleared ({_credit_summary(info)})! Nudging {display_name}..."
+                )
+                if deliver_unified_nudge(info, message, codex_home=codex_home, dry_run=dry_run):
+                    print(f"Successfully nudged {display_name} to continue!")
+                    if last_turn_id:
+                        nudged_turn_ids.add(last_turn_id)
+                was_limited = False
+                if once:
+                    print("Nudge complete (--once). Exiting.")
+                    return
+                print(f"Resuming monitor for {display_name} (checking every {interval}s)...")
 
-        # 3. Agent is active/working or idle with healthy credits
+        # 3. Healthy & working/idle
         else:
-            status_desc = info["agent_status"]
-            if info["agent_type"] in ("agy", "antigravity", "antigravity_cli"):
-                credit_desc = f"{info['quota_percent']}%" if info["quota_percent"] is not None else "healthy"
-            else:
-                credit_desc = f"{info['credit_percent']}%" if info["credit_percent"] is not None else "healthy"
             if verbose:
                 print(
-                    f"[{now.strftime('%H:%M:%S')}] {display_name} is {status_desc} (credits/quota: {credit_desc}). Monitoring..."
+                    f"[{now.strftime('%H:%M:%S')}] {display_name} is {info['agent_status']} ({_credit_summary(info)}). Monitoring..."
                 )
 
         try:
@@ -573,15 +1459,69 @@ def monitor_agent(
             sys.exit(0)
 
 
+def print_session_list(codex_home: Optional[Path] = None) -> None:
+    c_sessions = list_codex_sessions(codex_home=codex_home, max_unloaded=12)
+    h_agents = [a for a in list_agents() if not is_codex_herdr_agent(a)]
+
+    if not c_sessions and not h_agents:
+        print("No Codex sessions or active Herdr Antigravity agents found.")
+        return
+
+    if c_sessions:
+        live_count = sum(1 for s in c_sessions if s["is_loaded"])
+        hist_db = find_latest_sqlite(codex_home or get_codex_home(), "thread_history")
+        con_hist = connect_sqlite_ro(hist_db)
+        turn_states: Dict[str, str] = {}
+        if con_hist:
+            try:
+                for s in c_sessions:
+                    r = con_hist.execute(
+                        "SELECT status FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1",
+                        (s["thread_id"],),
+                    ).fetchone()
+                    if r:
+                        st = r["status"]
+                        turn_states[s["thread_id"]] = "working" if st == "inProgress" else st
+            except sqlite3.Error:
+                pass
+            finally:
+                con_hist.close()
+
+        print(f"Codex Sessions ({live_count} live, {len(c_sessions)} shown):")
+        print(f"{'Thread ID':<10} {'Live':<6} {'Origin':<8} {'State':<12} {'Name'}")
+        print("-" * 78)
+        for s in c_sessions:
+            tid_short = s["thread_id"][:8]
+            live = "yes" if s["is_loaded"] else "no"
+            state = turn_states.get(s["thread_id"], "idle")
+            if state == "completed":
+                state = "idle"
+            print(f"{tid_short:<10} {live:<6} {s['origin']:<8} {state:<12} {s['display_name']}")
+
+    if h_agents:
+        if c_sessions:
+            print()
+        print(f"Herdr Antigravity Agents ({len(h_agents)}):")
+        print(f"{'Pane':<8} {'Display Name':<28} {'Agent':<12} {'Status':<10} {'Title'}")
+        print("-" * 78)
+        for a in h_agents:
+            pane = a.get("pane_id", "")
+            disp = a.get("display_agent") or "-"
+            agent_type = a.get("agent", "")
+            status = a.get("agent_status", "")
+            title = a.get("terminal_title_stripped") or ""
+            print(f"{pane:<8} {disp:<28} {agent_type:<12} {status:<10} {title}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="agent-nudge",
-        description="Monitor a Herdr coding agent session and automatically wake it up when credits reset.",
+        description="Monitor a Codex (App/CLI) or Herdr Antigravity session and wake it when credits reset.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
-  agent-nudge usps-setup
-  agent-nudge usps-setup --check-once
-  agent-nudge usps-setup --message "Credits restored! Resume implementation."
+  agent-nudge "agent nudge test"
+  agent-nudge "Reader app" --check-once
+  agent-nudge usps-agy --message "Quota restored! Resume implementation."
   agent-nudge --list
 """,
     )
@@ -589,7 +1529,7 @@ def main() -> None:
     parser.add_argument(
         "target",
         nargs="?",
-        help="Agent name, pane ID, or session UUID (e.g. 'usps-setup' or 'w1:p6').",
+        help="Session name/substring, thread UUID, or Herdr pane ID (e.g. 'Reader app' or 'w1:p8').",
     )
     parser.add_argument(
         "--check-once",
@@ -600,7 +1540,7 @@ def main() -> None:
     parser.add_argument(
         "--once",
         action="store_true",
-        help="Exit after sending the first successful wake-up prompt (default is to keep monitoring continuously).",
+        help="Exit after sending the first successful wake-up prompt (default is continuous monitoring).",
     )
     parser.add_argument(
         "--message",
@@ -619,19 +1559,19 @@ def main() -> None:
         "--buffer",
         "-b",
         type=int,
-        default=300,
-        help="Buffer seconds to wait after scheduled reset time before sending prompt (default: 300s / 5m).",
+        default=None,
+        help=f"Buffer seconds after reset time before checking/nudging (default: {DEFAULT_CODEX_BUFFER_SEC}s Codex, {DEFAULT_HERDR_BUFFER_SEC}s Herdr).",
     )
     parser.add_argument(
         "--loop",
         "-l",
         action="store_true",
-        help=argparse.SUPPRESS,  # Deprecated alias: looping is now the default
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Show what prompt would be sent without actually modifying session state.",
+        help="Show what prompt would be sent without modifying session state.",
     )
     parser.add_argument(
         "--verbose",
@@ -642,30 +1582,15 @@ def main() -> None:
     parser.add_argument(
         "--list",
         action="store_true",
-        help="List all active agents in Herdr and exit.",
+        help="List active/recent Codex sessions and Herdr Antigravity agents, then exit.",
     )
 
     args = parser.parse_args()
 
     if args.list or not args.target:
-        agents = list_agents()
-        if not agents:
-            print("No active agents found in Herdr.")
-            sys.exit(0)
-        print(f"Active Herdr Agents ({len(agents)}):")
-        print(f"{'Pane':<8} {'Display Name':<28} {'Agent':<8} {'Status':<10} {'Title'}")
-        print("-" * 75)
-        for a in agents:
-            pane = a.get("pane_id", "")
-            disp = a.get("display_agent") or "-"
-            agent_type = a.get("agent", "")
-            status = a.get("agent_status", "")
-            title = a.get("terminal_title_stripped") or ""
-            print(f"{pane:<8} {disp:<28} {agent_type:<8} {status:<10} {title}")
-
-        if not args.target:
-            print("\nSpecify a target agent to monitor: agent-nudge <target>")
-            sys.exit(0)
+        print_session_list()
+        if not args.target and not args.list:
+            print("\nSpecify a target session to monitor: agent-nudge <target>")
         sys.exit(0)
 
     monitor_agent(
