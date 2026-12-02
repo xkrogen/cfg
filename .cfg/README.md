@@ -39,7 +39,8 @@ where the tools read them; do not install agent configuration as symlinks into
 - `~/.agents/skills`: real shared skill directories tracked in personal cfg,
   symlinked from `~/.gemini/config/skills` and `~/.gemini/antigravity-cli/skills`.
   Includes wrap-up, coding-guidelines, disk-cleanup, gh-stack, herdr,
-  make-pages-interactive, transcription, skill-simplifier, and oss.
+  make-pages-interactive, transcription, skill-simplifier, oss, and html-plan
+  (a pinned vendored copy; provenance and refresh steps in its `PROVENANCE.md`).
 - `~/.codex/skills`: personal-only skills; `~/.copilot/skills`: work-only skills
   owned by cfgli/the work overlay. Shared implementations belong in personal cfg.
 - `~/.cfg/dotfiles/.agents -> ../../.agents`,
