@@ -1,6 +1,6 @@
 ---
 name: herdr
-description: "Control Herdr, a terminal multiplexer for coding agents. Use only when the user explicitly mentions Herdr or asks to use Herdr to inspect or control panes, tabs, workspaces, commands, or another agent. Do not use merely because a task could benefit from a background terminal, delegation, or parallel work. Requires HERDR_ENV=1."
+description: "Use for explicit Herdr control or when active instructions require a dedicated human-interactive pane. Not merely for background execution, delegation, or parallel work. Requires HERDR_ENV=1."
 ---
 
 # Herdr
@@ -95,7 +95,7 @@ To control a saved SSH machine, use the same global prefix for discovery and eve
 ```bash
 herdr --machine <label-or-id> agent list
 herdr --machine <label-or-id> pane list
-herdr --machine <label-or-id> agent prompt <remote-agent-name> "Reply with your current status." --wait --timeout 120000
+herdr --machine <label-or-id> agent get <remote-agent-name>
 ```
 
 The selector must be an enabled saved profile ID or a unique, case-sensitive label, not an arbitrary SSH hostname. Commands use that profile's remote session without an open TUI. Do not combine `--machine` with `--session` or `--remote`. Discover IDs on that machine; inherited local IDs and `--current` do not identify remote panes.
@@ -105,6 +105,11 @@ Both installations must support machine API forwarding, and the remote server mu
 `herdr machine list` lists saved connection profiles, not a cross-machine pane inventory; add `--json` for scripts. Only add, remove, enable, or disable profiles when the user asks. Removing a profile disconnects the client but does not stop remote sessions. Interactive `machine add` discovers running remote sessions and may ask the user to pick one; non-interactive setup uses the remote default session unless `--remote-session` is explicitly supplied. Use `herdr machine status [<label-or-id>] --json` to diagnose a failing machine. `herdr machine reconnect` needs the user to complete SSH authentication in their terminal; do not run it for them. Setup asks before stopping an incompatible server and defaults to No; do not approve replacement without the user's consent. Experimental handoff is not part of `machine add`.
 
 ## Start and coordinate an agent
+
+Use available native messaging or the active session's required communication
+transport for agent-to-agent coordination. In that case Herdr owns pane/session
+lifecycle and identity discovery only; terminal prompt examples are not an exception.
+Never fall back to terminal injection when the required messaging transport fails.
 
 Default to a sibling pane in the current tab and the current working directory. Do not create a workspace, tab, worktree, or different cwd unless the user explicitly requests that topology or location.
 
@@ -136,7 +141,8 @@ herdr agent start reviewer --kind codex --pane <returned-pane-id> -- <agent-args
 
 A successful `agent start` returns only after Herdr detects the expected agent in the same pane and considers it ready for interactive input. If the agent is blocked during startup, the command returns `agent_not_ready` immediately but keeps the name available for `agent read` and `agent send-keys`. Wait until the agent becomes idle before prompting it. Startup defaults to a 30-second timeout.
 
-Submit work through the agent surface:
+Only when messaging tools are unavailable and the active communication policy permits
+terminal prompting, submit text through the agent surface:
 
 ```bash
 herdr agent prompt reviewer "Review the current diff and report only actionable findings." --wait --timeout 120000
@@ -199,7 +205,23 @@ Use `--format ansi` when colors and terminal styling are evidence. Otherwise use
 
 `--lines` asks Herdr for more rows from the pane's available screen and host scrollback. Alternate-screen rows do not enter ordinary host scrollback. For supported idle agents, Herdr can collect application-owned history and restore the viewport afterward, but not every application or response can be recovered this way.
 
-If a larger recent read still does not reveal the completed response, ask the agent to write it as Markdown in a temporary directory and reply only with the file path, then read that file on the same machine. Use this only as a fallback; do not request file output in the initial prompt.
+If a larger recent read still does not reveal the completed response, use the permitted messaging transport to ask for a file in an approved artifact directory and its path, then read it on the same machine. Use this only as a fallback; do not request file output in the initial prompt.
+
+## Route human interactive input
+
+When authentication or another genuine human-input step is required, verify the
+managed-pane environment and create a dedicated pane using the no-focus geometry
+and cwd rules above. Run the actual interactive CLI there with normal terminal input
+handling, not an input-capturing or echoing wrapper. Do not use an unattended automation
+terminal as the human's input surface.
+
+Use the active communication policy to send one attention request naming the pane,
+host, required action, and paused task—never credentials, codes, or authentication URLs.
+Never submit sensitive input on the user's behalf or capture/repeat it in pane reads.
+If sensitive input visibly echoes, stop the prompt using its supported control and
+report the unsafe handoff without repeating the input. Leave authentication and
+approval decisions to the user. After completion, recheck the original operation in
+its actual caller environment and resume only the authorized task.
 
 ## Safety and coordination rules
 
