@@ -45,12 +45,12 @@ match upstream blob for blob.
 
 | Local path | Upstream path | Status | Upstream blob SHA | Local blob SHA |
 |---|---|---|---|---|
-| `SKILL.md` | `html-plan/skills/html-plan/SKILL.md` | **modified** (see below) | `140f8756f752f2abf718307f0fad2cd2dc715463` | `52e0e30e8eb38205ea9f0d4f4784508713a8ab06` |
-| `references/blocks.md` | `html-plan/skills/html-plan/references/blocks.md` | verbatim | `65f514b3af56fe1195e9cd95bb5ac8adc9b58250` | `65f514b3af56fe1195e9cd95bb5ac8adc9b58250` |
-| `examples/scheduled-send.html` | `html-plan/skills/html-plan/examples/scheduled-send.html` | verbatim | `b05fddaa0f13b512c519cc9d2891cc8eb67011e3` | `b05fddaa0f13b512c519cc9d2891cc8eb67011e3` |
-| `runtime/htmlplan.css` | `html-plan/skills/html-plan/runtime/htmlplan.css` | verbatim | `c2414ee57a3210cee237336d9ddf9344789bd5bd` | `c2414ee57a3210cee237336d9ddf9344789bd5bd` |
-| `runtime/htmlplan.js` | `html-plan/skills/html-plan/runtime/htmlplan.js` | verbatim | `e8696b30c123e8cedae8d874c78cd07fa2537b1c` | `e8696b30c123e8cedae8d874c78cd07fa2537b1c` |
-| `runtime/pack.mjs` | `html-plan/skills/html-plan/runtime/pack.mjs` | verbatim | `710a96c43747139bb1c85f46eccea05b61c6c9ec` | `710a96c43747139bb1c85f46eccea05b61c6c9ec` |
+| `SKILL.md` | `html-plan/skills/html-plan/SKILL.md` | **modified** (see below) | `140f8756f752f2abf718307f0fad2cd2dc715463` | `78a1dec2f720497c49066af2d8e9cebaa944a826` |
+| `references/blocks.md` | `html-plan/skills/html-plan/references/blocks.md` | **modified** | `65f514b3af56fe1195e9cd95bb5ac8adc9b58250` | `e7ac805dffa03b8f404170991d672dad7524bd52` |
+| `examples/scheduled-send.html` | `html-plan/skills/html-plan/examples/scheduled-send.html` | **modified** | `b05fddaa0f13b512c519cc9d2891cc8eb67011e3` | `b6aa36c95d1d27a883896fee045d31a3f1526a58` |
+| `runtime/htmlplan.css` | `html-plan/skills/html-plan/runtime/htmlplan.css` | **modified** | `c2414ee57a3210cee237336d9ddf9344789bd5bd` | `9983a20a706d6f0b67e4d1d504b68debf97af5a1` |
+| `runtime/htmlplan.js` | `html-plan/skills/html-plan/runtime/htmlplan.js` | **modified** | `e8696b30c123e8cedae8d874c78cd07fa2537b1c` | `ff73dea1aa7a2e2b10502e2426f05cc3804351f5` |
+| `runtime/pack.mjs` | `html-plan/skills/html-plan/runtime/pack.mjs` | **modified** | `710a96c43747139bb1c85f46eccea05b61c6c9ec` | `ee9a0cd5072d5ce491c43613ae7ff6494dae174b` |
 | `LICENSE` | `LICENSE` (repo root) | verbatim | `d645695673349e3947e8e5ae42332d0ac3164cd7` | `d645695673349e3947e8e5ae42332d0ac3164cd7` |
 | `README.md` | `html-plan/README.md` | **adapted** (local README, not a copy) | `2bd9c37d6470566954e90ad93c26fa4c0e042f50` | n/a |
 | `PROVENANCE.md` | none (local) | local-only | n/a | n/a |
@@ -60,8 +60,8 @@ is not vendored. Its metadata is recorded in [Upstream](#upstream).
 
 ## Local modifications
 
-Only `SKILL.md` and `README.md` differ from upstream. The runtime, references, example, and
-license files are byte-identical to upstream.
+`SKILL.md`, the block reference, runtime, packer, and example include local changes.
+`LICENSE` remains byte-identical to upstream. The upstream pin is unchanged.
 
 `SKILL.md`:
 
@@ -70,18 +70,41 @@ license files are byte-identical to upstream.
    `Plan this: the change the user asked for after /html-plan, or the change they named in the conversation.`
    `$ARGUMENTS` is substituted only by Claude Code, so other agents would receive the literal text.
 
-Nothing else changed. The frontmatter (`name`, `description`) is unchanged and is valid for
-Copilot CLI, Codex, and Claude Code.
+3. **Explicit reader decisions and review rounds:** rules, handoff steps, and response
+   examples use unselected recommendations and a review-before-build comment/reply loop.
+
+The frontmatter (`name`, `description`) is unchanged and is valid for Copilot CLI,
+Codex, and Claude Code.
+
+Local runtime and reference changes (2026-12-03):
+
+- `runtime/htmlplan.js`: unselected radio/checkbox groups; `data-recommended` badges;
+  automatic Other choices with persisted text; answered/unanswered counters and response
+  exports. Legacy `checked` becomes an unselected recommendation. Version 2 storage
+  distinguishes explicit answers from automatically saved legacy defaults; unversioned
+  choices without explicit interaction metadata stay unanswered. Other text and thread
+  state are preserved. `doc-thread` provides
+  inline and overview review controls, persisted drafts/replies/resolution, round-aware
+  acceptance, and quoted thread exports.
+- `runtime/htmlplan.css`: recommendation badges, Other fields, responsive review controls,
+  inline threads, and the review overview.
+- `runtime/pack.mjs`: validates thread IDs/status/content, excludes review history from
+  exhibit counts, preserves the quote exemption from prose checks, and warns about
+  pre-checked radios instead of missing selections. `doc-calls sketch` permits fictional
+  paths without missing-source warnings; real call trees retain those checks.
+- `references/blocks.md`: documents the choice, Other, thread, and call-sketch contracts.
+- `examples/scheduled-send.html`: uses `data-recommended` and marks fictional call trees
+  as sketches so the standalone example lints without warnings.
 
 `README.md` is a local rewrite of upstream `html-plan/README.md`. It keeps the same
 credit and license information and adds the local-copy notice and Node requirement.
 
 Known Claude-specific strings were left intentionally, because they are user-visible UI copy
-in `runtime/htmlplan.js` and `runtime/htmlplan.css` and this copy stays verbatim for clean
-diffs. They are "Copy response" and "Paste into Claude" (`htmlplan.js`), "Comment for Claude…",
+in `runtime/htmlplan.js` and `runtime/htmlplan.css`; they are not part of the local review
+workflow changes. They include "Copy response" (`htmlplan.js`), "Comment for Claude…",
 "Copied — paste it back to Claude", "This goes to Claude when you press Send.", and CSS font
 names ("Anthropic Sans/Serif/Mono", which fall back to system fonts). Expect these strings to
-remain until upstream changes them.
+remain independently of the local review features.
 
 ## Safety review (pack.mjs and htmlplan.js, at sync time)
 
@@ -131,7 +154,7 @@ git diff --no-index --stat ~/.agents/skills/html-plan/runtime/htmlplan.js scratc
 Then:
 
 1. Take the upstream diff for each file. Apply only the changes that matter, keep the
-   verbatim-file blobs unchanged where possible, and reapply the two `SKILL.md` local edits
+   verbatim-file blobs unchanged where possible, and reapply the local modifications
    listed under [Local modifications](#local-modifications).
 2. Repeat the [Safety review](#safety-review-packmjs-and-htmlplanjs-at-sync-time) on any changed
    `pack.mjs` or `htmlplan.js`.

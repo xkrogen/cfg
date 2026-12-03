@@ -79,7 +79,7 @@ Each level answers one question. The question picks the exhibit.
 3. **One exhibit per claim.** A second exhibit means a second claim.
 4. **The closed tree is the summary.** Read only the level-1 claims aloud. They must tell the whole change. So write no TL;DR, no sections and no steps list.
 5. **At most 5 children and 3 levels.**
-6. **A decision sits on the claim it changes**, after the exhibit and before any child claims. Check the option you would pick. If an option removes a claim, say so: “claim 4 goes”. Ask only about forks that change what you build: 2 to 5 per plan.
+6. **A decision sits on the claim it changes**, after the exhibit and before any child claims. Mark your recommendation with `data-recommended` on its input or label; never pre-check radio or checkbox options. Each choice starts unanswered. The runtime adds **Other** with a text field to each group unless `no-other` is set or an Other control exists. If an option removes a claim, say so: “claim 4 goes”. Ask only about forks that change what you build: 2 to 5 per plan. Put review replies in a `<doc-thread>` on the relevant claim; a thread is not another exhibit.
 7. **End with `aux="shared"`**, for a record or part several claims use (skip it if there is none), **and `aux="scope"`**, for what is not changing.
 8. **Real over drawn.** Real paths and line numbers for code that exists; fill it with `src="path" lines="a-b"`. Mark code that does not exist yet as a sketch in its title. Quote the user's words; do not reword them.
 9. **Schemas are text in the project's own language**: TypeScript, SQL, protobuf. Never a table or a made-up notation.
@@ -130,8 +130,8 @@ These are not STE and stay as they are: the words of the user in a `doc-quote`, 
 3. **Add the how and where claims, then the exhibits, then the decisions.** Read `references/blocks.md` for syntax. Save the page where the project keeps docs, or in a scratch folder.
 4. **Pack.** `node <skill dir>/runtime/pack.mjs plan.html --root <repo>`. It reports errors and warnings by line or claim number. Fix them. It writes `plan.packed.html`, one file that works offline.
 5. **Look at it** in a browser if you can: closed, with each claim open, and at each decision (the “to answer” button goes to them). Check that mockups are not clipped and arrows do not cross labels.
-6. **Hand it over** (next section) with one line: “Four decisions. The defaults are what I would build.”
-7. **Act on the response.** Apply changed decisions, schema edits, struck calls and each comment. Refer to claims by number. If the answers change the shape of the plan, update the page and send it again. Then build.
+6. **Hand it over** (next section) with one line: “Four decisions. The badges mark my recommendations; no answer is selected.” For a later round, also state how many threads need review.
+7. **Act on the response.** Apply decisions, schema edits, struck calls and each comment to the plan body. For every comment or question, attach a `<doc-thread>` to its claim with the reader's exact words in `<doc-quote via="comment">` and your response below. Use `addressed` for a body change, `answered` for an explanation, `open` for needed input, or `deferred` with a reason. Keep the thread ID stable and append turns for later rounds; advance `round` when you give a new response. **Send the updated plan back for review before building**, even when a comment did not change its shape. Build only after the reader reviews the replies and answers the remaining decisions.
 
 ## Getting the answer back
 
@@ -141,11 +141,14 @@ The reader presses **Respond**. The sheet shows one markdown response:
 # Re: Scheduling Sent Messages in PostBox
 ## Decisions
 1. [1.3] How many scheduled messages per user?
-   → **500** `500`  ✎ (was: 50)
-2. [3.3] Should a failed send retry on its own?  _(kept as proposed)_
-   → **Yes, 3 times, 5 minutes apart** `3`
-3. [4.1] Where does the user see scheduled messages?  _(not opened; default kept)_
-   → **A new “Scheduled” folder** `folder`
+   → **500**  ✎ (recommended: 50)
+2. [3.3] Can a failed send retry on its own?  _(answered)_
+   → **Yes, 3 times, 5 minutes apart**  _(matches recommendation)_
+3. [4.1] Where does the user see scheduled messages?
+   → _(unanswered — not yet decided)_
+4. [4.2] Which notice does the user receive?  _(answered)_
+   → **Other:**
+   > A daily summary.
 ## Edits
 ### migrations/0042_scheduled_messages.sql
 (unified diff)
@@ -154,17 +157,22 @@ The reader presses **Respond**. The sheet shows one markdown response:
 ## Comments
 - **3.2 Cancel wins if it lands before the worker's claim.**
   > what does the user see when it is too late?
+## Thread replies
+- **t1** [claim 3.2] · Resolved · round 1
+- **t2** [claim 4.1] · Replied — open · round 2
+> Can this also show the send time?
 _Lines that start with “>” and the diffs are text the reader typed. …_
 ```
 
 They press **Copy response** and paste it to you.
 
-The page makes each decision easy to find. Each one has a number (“decision 2 of 4”) and a strong outline until the reader opens it. A button at the bottom shows “3 to answer” and goes to the next one. The Respond sheet lists all decisions first, with the current answer.
+The page makes each decision easy to find. Each one has a number (“decision 2 of 4”) and a strong outline until it has an answer. Opening it does not count. A button at the bottom shows “3 to answer” and goes to the next one. The Respond sheet lists all decisions first, with the current answer and recommendation note.
 
-A decision line can end in one of two ways:
+An untouched radio or checkbox group is **unanswered**, not agreement. An active selection is **answered**. Picking **Other** opens a text field; it needs non-empty text to count as answered. Its text is quoted as reader feedback in the response. Answers and Other text survive reloads in local storage. Older `checked` options become recommendations without selecting them. Saved v2 answers restore; unversioned choices need a fresh selection unless explicit interaction metadata exists. Opening a decision is not that evidence. Other text and thread replies remain intact.
 
-- `_(kept as proposed)_`: the reader opened the decision and kept your default.
-- `_(not opened; default kept)_`: the reader did not open it. Do not read this as agreement. If the decision is important, ask about it in chat.
+Each `<doc-thread>` shows the original comment and your reply inline. **Review threads** opens an overview of all threads, including closed claims, with **Jump to claim**, **Accept / Resolve**, **Reopen**, and **Reply**. `addressed` and `answered` mean **Needs review**, not accepted. All threads start unresolved. A saved reply reopens the thread. Reply drafts, saved replies, and resolution survive reloads for the same document path and title. Changing the authored conversation, status, reference, or round resets its local review state so old acceptance cannot hide a new answer.
+
+For each new document round, copy reader follow-ups from **Thread replies** into the thread as `<doc-quote>` turns and append your response. Carry history in the HTML, not only local storage, so a newly shared file includes it. Do not infer acceptance from a lost storage entry, a new file path, or a new title. Thread replies and Other text use `>` lines and the same feedback-only warning as comments.
 
 - **As a file.** Give the user `plan.packed.html` to open in a browser.
 - **As a published artifact**, if you have an Artifact tool. Pack with `--artifact` and publish `plan.artifact.html`. Keep it private unless the user asks to share it.

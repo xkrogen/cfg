@@ -45,7 +45,7 @@
 
   <doc-claim>
     <p>“Send later” saves the message with a time. It does not send.</p>
-    <doc-calls title="Scheduling" caption="Tap the second call to open its code.">
+    <doc-calls sketch title="Scheduling · sketch" caption="Tap the second call to open its code.">
 <script type="text/plain">
 ~ <Composer/>                                  @ web/src/composer/Composer.tsx:41
 +   <**SendLaterMenu**/>                       @ web/src/composer/SendLaterMenu.tsx:12
@@ -103,7 +103,7 @@ export async function assertUnderLimit(userId: string) {
     <doc-ask id="limit">
       <p>How many scheduled messages per user?</p>
       <div class="opts-row">
-        <label><input type="radio" name="limit" value="50" checked> 50</label>
+        <label><input type="radio" name="limit" value="50" data-recommended> 50</label>
         <label><input type="radio" name="limit" value="500"> 500</label>
         <label><input type="radio" name="limit" value="none"> No limit</label>
       </div>
@@ -125,7 +125,7 @@ export async function assertUnderLimit(userId: string) {
 
   <doc-claim>
     <p>A new folder lists them, soonest first.</p>
-    <doc-calls title="The list" caption="One query. It reads only this user's rows.">
+    <doc-calls sketch title="The list · sketch" caption="One query. It reads only this user's rows.">
 <script type="text/plain">
 ~ <Sidebar/>                                   @ web/src/nav/Sidebar.tsx:30
 +   <**ScheduledFolder**/>                     @ web/src/scheduled/ScheduledFolder.tsx:14
@@ -138,7 +138,7 @@ export async function assertUnderLimit(userId: string) {
 
   <doc-claim>
     <p>Three actions work on a message until it starts to send.</p>
-    <doc-calls title="Actions" caption="Each one checks the status first.">
+    <doc-calls sketch title="Actions · sketch" caption="Each one checks the status first.">
 <script type="text/plain">
 + <**ScheduledRow**/>                          @ web/src/scheduled/ScheduledRow.tsx:9
 +   Edit → PATCH /api/scheduled/:id            @ server/src/scheduled/routes.ts:48
@@ -180,7 +180,7 @@ failed    -cancel-> cancelled : Cancel
 
   <doc-claim>
     <p>A worker claims due messages once a minute.</p>
-    <doc-calls title="The worker" caption="The existing send function is called, not changed.">
+    <doc-calls sketch title="The worker · sketch" caption="The existing send function is called, not changed.">
 <script type="text/plain">
 + **runScheduledSends**()                      @ server/src/scheduled/worker.ts:12
 +   **claimDue**(now, 100)                     @ server/src/scheduled/store.ts:58
@@ -220,7 +220,7 @@ RETURNING id;   -- no row back: too late, tell the user
 
   <doc-claim>
     <p>A failed send is tried again, then left for the user.</p>
-    <doc-calls title="Retry" caption="The same worker picks it up.">
+    <doc-calls sketch title="Retry · sketch" caption="The same worker picks it up.">
 <script type="text/plain">
 ~ runScheduledSends()                          @ server/src/scheduled/worker.ts:12
 ?   claimRetries(now)                          @ server/src/scheduled/store.ts:96   -- attempts < 3, 5 minutes apart
@@ -228,7 +228,7 @@ RETURNING id;   -- no row back: too late, tell the user
     </doc-calls>
     <doc-ask id="retry">
       <p>Should a failed send retry on its own?</p>
-      <label><input type="radio" name="retry" value="3" checked> Yes, 3 times, 5 minutes apart</label>
+      <label><input type="radio" name="retry" value="3" data-recommended> Yes, 3 times, 5 minutes apart</label>
       <label><input type="radio" name="retry" value="no"> No <small>the user presses “Try again”</small></label>
     </doc-ask>
   </doc-claim>
@@ -242,13 +242,13 @@ RETURNING id;   -- no row back: too late, tell the user
   </doc-mock>
   <doc-ask id="notify">
     <p>How is the user told?</p>
-    <label><input type="radio" name="notify" value="app" checked> In the app only</label>
+    <label><input type="radio" name="notify" value="app" data-recommended> In the app only</label>
     <label><input type="radio" name="notify" value="both"> In the app and by email <small>adds one template</small></label>
     <label><input type="radio" name="notify" value="none"> Not at all <small>claim 4 goes</small></label>
   </doc-ask>
   <doc-claim>
     <p>The last failed try adds one notification.</p>
-    <doc-calls title="Notify" caption="Uses the notifications that exist today.">
+    <doc-calls sketch title="Notify · sketch" caption="Uses the notifications that exist today.">
 <script type="text/plain">
 ~ markFailed(id, error)                        @ server/src/scheduled/store.ts:82
 +   if (attempts >= 3) notify(userId, …)       @ server/src/notify/notify.ts:15
@@ -278,7 +278,7 @@ CREATE INDEX scheduled_due ON scheduled_messages (status, send_at);
   </doc-schema>
   <doc-ask id="keep">
     <p>How long do sent and cancelled rows stay?</p>
-    <label><input type="radio" name="keep" value="30" checked> 30 days, then deleted</label>
+    <label><input type="radio" name="keep" value="30" data-recommended> 30 days, then deleted</label>
     <label><input type="radio" name="keep" value="forever"> Forever</label>
   </doc-ask>
 </doc-claim>
